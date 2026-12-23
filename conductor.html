@@ -285,6 +285,22 @@ pillar_config.json, visual_timeline.json) are handled by admin.html
                 <button id="start-pillar-cal-btn" class="primary">🏛️ START PILLAR CAL</button>
                 <button id="stop-pillar-cal-btn" style="background:#600; border-color:#a00;">⏹️ STOP</button>
             </div>
+            <div style="font-size:0.85rem; margin:12px 0 6px;">🔈 <b>Level balance</b>: pillars stay on reset_pillar (tap each screen once to enable sound); level_meter.html runs on this laptop with the USB mic at a seat.</div>
+            <div class="btn-group">
+                <select id="level-bands" style="flex:1; background:#111; color:#eee; border:1px solid #555; border-radius:4px; padding:6px;">
+                    <option value="full">Full: 63 Hz – 4 kHz (~1 min)</option>
+                    <option value="quick">Quick: 1 kHz (~17 s)</option>
+                </select>
+                <select id="level-db" style="flex:1; background:#111; color:#eee; border:1px solid #555; border-radius:4px; padding:6px;">
+                    <option value="-30">-30 dBFS (quiet)</option>
+                    <option value="-20" selected>-20 dBFS</option>
+                    <option value="-15">-15 dBFS (loud)</option>
+                </select>
+            </div>
+            <div class="btn-group" style="margin-top:6px;">
+                <button id="level-test-btn" class="primary">🔈 LEVEL TEST</button>
+                <button id="level-results-btn" class="secondary">📊 Levels &amp; Trims</button>
+            </div>
         </div>
 
         <!-- DYNAMIC TUNING MODE -->
@@ -1450,6 +1466,182 @@ pillar_config.json, visual_timeline.json) are handled by admin.html
         conductorLog(`Started ${Object.keys(pillarUrls).length} pillars`, 'info');
     }
 
+
+    // ==================== LEVEL BALANCE ====================
+    // LEVEL TEST writes a schedule to levels/current (and a copy to levels/runs/<runId>):
+    // each pillar in turn plays band-limited noise on its lower (left) and roof (right) speaker.
+    // reset_pillar plays it; level_meter.html on the laptop measures it at a seat and writes
+    // levels/results/<runId>/<position>. Trims live in levels/trims/<pillar> = { lower, roof } dB;
+    // reset_pillar and epillar apply them live. Admin and pillar_config are not involved.
+    const LEVEL_BANDS = { quick: [1000], full: [63, 250, 1000, 4000] };
+    const LEVEL_BALANCE_HZ = [250, 1000, 4000];   // the sub band is set by hand
+    const LEVEL_STEP_MS = 1500, LEVEL_GAP_MS = 300, LEVEL_NOISE_MS = 2000, LEVEL_LEAD_MS = 6000;
+    const LEVEL_SNR_MIN_DB = 10, LEVEL_TRIM_MIN_DB = -30;
+    const LEVEL_CHANNELS = ['lower', 'roof'];
+    let levelRuns = {}, levelResults = {}, levelTrimsAll = {};
+    const levelExcluded = new Set();
+    let levelSuggested = {};
+
+    // Pure: the schedule for one test. Exported for tests via window.__levelSchedule.
+    function buildLevelSchedule(pillars, bands, startAt, levelDb, trims) {
+        const steps = [];
+        let t = LEVEL_NOISE_MS + LEVEL_GAP_MS;
+        for (const pillar of pillars) for (const ch of LEVEL_CHANNELS) for (const hz of bands) {
+            steps.push({ i: steps.length, pillar, ch, hz, t0: t, durMs: LEVEL_STEP_MS });
+            t += LEVEL_STEP_MS + LEVEL_GAP_MS;
+        }
+        const snap = {};
+        for (const p of pillars) snap[p] = { lower: Number(trims?.[p]?.lower) || 0, roof: Number(trims?.[p]?.roof) || 0 };
+        return { runId: Math.floor(startAt), startAt: Math.floor(startAt), levelDb, noise: { t0: 0, durMs: LEVEL_NOISE_MS },
+                 steps, trims: snap, totalMs: t };
+    }
+
+    // Pure: averages and suggested trims from runs + results. Exported via window.__levelTable.
+    function computeLevelTable(runs, results, excluded, mode) {
+        const acc = {};   // pillar -> ch -> hz -> [raw dB]
+        const positions = [];
+        for (const [runId, perPos] of Object.entries(results || {})) {
+            const run = runs[runId];
+            for (const [key, res] of Object.entries(perPos || {})) {
+                const id = `${runId}/${key}`;
+                let ok = 0, dropped = 0;
+                if (run) for (const s of run.steps || []) {
+                    const r = res.steps && res.steps[s.i];
+                    if (!r || r.missing || r.clip || typeof r.db !== 'number' || (typeof r.snr === 'number' && r.snr < LEVEL_SNR_MIN_DB)) { dropped++; continue; }
+                    ok++;
+                    if (excluded.has(id)) continue;
+                    const trim = Number(run.trims?.[s.pillar]?.[s.ch]) || 0;
+                    (((acc[s.pillar] ||= {})[s.ch] ||= {})[s.hz] ||= []).push(r.db - trim);
+                }
+                positions.push({ id, runId, key, pos: res.pos || key, at: res.at, ok, dropped, missingRun: !run, included: !excluded.has(id) });
+            }
+        }
+        const mean = a => a && a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
+        const rows = [];
+        for (const pillar of Object.keys(acc).sort()) for (const ch of LEVEL_CHANNELS) {
+            const byHz = acc[pillar][ch] || {};
+            const hz = {};
+            for (const [f, vals] of Object.entries(byHz)) hz[f] = { mean: mean(vals), n: vals.length };
+            const bal = mean(LEVEL_BALANCE_HZ.filter(f => hz[f]).map(f => hz[f].mean));
+            rows.push({ pillar, ch, hz, bal });
+        }
+        const groupOf = r => mode === 'height' ? r.ch : 'all';
+        const target = {};
+        for (const r of rows) if (r.bal !== null) target[groupOf(r)] = Math.min(target[groupOf(r)] ?? Infinity, r.bal);
+        for (const r of rows) {
+            r.suggested = r.bal === null ? null
+                : Math.max(LEVEL_TRIM_MIN_DB, Math.round((target[groupOf(r)] - r.bal) * 2) / 2);
+        }
+        positions.sort((a, b) => (a.at || 0) - (b.at || 0));
+        return { rows, positions, target };
+    }
+    window.__levelSchedule = buildLevelSchedule;
+    window.__levelTable = computeLevelTable;
+
+    async function startLevelTest() {
+        const bands = LEVEL_BANDS[document.getElementById('level-bands').value] || LEVEL_BANDS.full;
+        const levelDb = Number(document.getElementById('level-db').value) || -20;
+        const devs = (await db.ref('devices').once('value')).val() || {};
+        const now = Date.now() + serverOffset;
+        const ids = pillarSpots.map(p => p.id);
+        if (!ids.length) { alert('No pillars in pillar_config.'); return; }
+        const alive = ids.filter(id => devs[id] && devs[id].lastSeen && now - devs[id].lastSeen < HEARTBEAT_TIMEOUT_MS);
+        const ready = alive.filter(id => devs[id].page === 'reset_pillar' && devs[id].levelReady);
+        const notReady = ids.filter(id => !ready.includes(id)).map(id =>
+            !alive.includes(id) ? `${id} (offline)` : devs[id].page !== 'reset_pillar' ? `${id} (not on reset_pillar)` : `${id} (tap its screen to enable sound)`);
+        if (!alive.length) { alert('No pillars online. Open reset_pillar.html on the pillars.'); return; }
+        if (notReady.length && !confirm(`Not ready for the level test:\n\n${notReady.join('\n')}\n\nRun anyway? Those pillars will be measured as silent.`)) return;
+        const run = buildLevelSchedule(alive, bands, now + LEVEL_LEAD_MS, levelDb, levelTrimsAll);
+        await db.ref(`levels/runs/${run.runId}`).set(run);
+        await db.ref('levels/current').set(run);
+        conductorLog(`🔈 Level test ${run.runId}: ${run.steps.length} steps (${bands.join(', ')} Hz) on ${alive.join(', ')} at ${levelDb} dBFS; ` +
+                     `starts in ${LEVEL_LEAD_MS / 1000} s, lasts ${Math.round(run.totalMs / 1000)} s. Keep the room quiet.`, 'match');
+        showToast(`🔈 Level test starts in ${LEVEL_LEAD_MS / 1000} s (${Math.round(run.totalMs / 1000)} s long)`, false);
+    }
+
+    function fmtDb(v) { return v === null || v === undefined ? '—' : (v > 0 ? '+' : '') + v.toFixed(1); }
+
+    function renderLevelPanel() {
+        const ov = document.getElementById('level-overlay');
+        if (!ov || ov.style.display === 'none') return;
+        const mode = document.getElementById('level-balance-mode').value;
+        const { rows, positions, target } = computeLevelTable(levelRuns, levelResults, levelExcluded, mode);
+        levelSuggested = {};
+        document.getElementById('level-positions').innerHTML = positions.length ? positions.map(p =>
+            `<label style="display:block; margin:3px 0;"><input type="checkbox" data-pos="${p.id}" ${p.included ? 'checked' : ''}> ` +
+            `<b>${p.pos}</b> <span style="color:#888">${p.at ? new Date(p.at).toLocaleTimeString() : ''}</span> ` +
+            `${p.ok} ok${p.dropped ? `, <span style="color:#fc0">${p.dropped} dropped</span>` : ''}${p.missingRun ? ' <span style="color:#f66">(run missing)</span>' : ''}</label>`
+        ).join('') : '<span style="color:#888">None yet. Run a LEVEL TEST with level_meter.html open.</span>';
+        document.querySelectorAll('#level-positions input[data-pos]').forEach(cb => cb.onchange = () => {
+            if (cb.checked) levelExcluded.delete(cb.dataset.pos); else levelExcluded.add(cb.dataset.pos);
+            renderLevelPanel();
+        });
+        const hzCols = [...new Set(rows.flatMap(r => Object.keys(r.hz)).map(Number))].sort((a, b) => a - b);
+        const th = '', td = '';
+        const pillarsAll = [...new Set(pillarSpots.map(p => p.id).concat(rows.map(r => r.pillar)))];
+        let html = `<tr><th class="l">speaker</th>${hzCols.map(f => `<th>${f < 1000 ? f : f / 1000 + 'k'} Hz</th>`).join('')}` +
+                   `<th>balance</th><th>trim now</th><th>with trim</th><th>suggested</th><th>new trim</th></tr>`;
+        const heard = [];
+        for (const pillar of pillarsAll) for (const ch of LEVEL_CHANNELS) {
+            const r = rows.find(x => x.pillar === pillar && x.ch === ch) || { hz: {}, bal: null, suggested: null };
+            const cur = Number(levelTrimsAll[pillar]?.[ch]) || 0;
+            const withTrim = r.bal === null ? null : r.bal + cur;
+            if (withTrim !== null) heard.push(withTrim);
+            levelSuggested[`${pillar}|${ch}`] = r.suggested;
+            const bassNote = r.hz[63] && r.bal !== null ? ` title="63 Hz minus balance: ${fmtDb(r.hz[63].mean - r.bal)} dB"` : '';
+            html += `<tr><td class="l">${pillar.replace('PILLAR_', '')} ${ch}</td>` +
+                hzCols.map(f => `<td${f === 63 ? bassNote : ''}>${r.hz[f] ? fmtDb(r.hz[f].mean) : '—'}</td>`).join('') +
+                `<td><b>${fmtDb(r.bal)}</b></td><td>${fmtDb(cur)}</td><td>${fmtDb(withTrim)}</td>` +
+                `<td style="color:#00ffcc">${fmtDb(r.suggested)}</td>` +
+                `<td><input type="number" step="0.5" min="${LEVEL_TRIM_MIN_DB}" max="0" value="${cur}" data-trim="${pillar}|${ch}" style="width:70px; background:#000; color:#eee; border:1px solid #555;"></td></tr>`;
+        }
+        document.getElementById('level-table').innerHTML = html;
+        const spread = heard.length > 1 ? Math.max(...heard) - Math.min(...heard) : null;
+        document.getElementById('level-summary').innerHTML =
+            (spread === null ? 'No usable readings yet.' : `Spread with the current trims: <b>${spread.toFixed(1)} dB</b> (within 1–2 dB is good). `) +
+            Object.entries(target).map(([g, v]) => `Target${g === 'all' ? '' : ' ' + g}: ${fmtDb(v)} dBFS.`).join(' ');
+    }
+
+    async function saveLevelTrims(values) {
+        const out = {};
+        for (const [key, v] of Object.entries(values)) {
+            const [pillar, ch] = key.split('|');
+            const n = Math.max(LEVEL_TRIM_MIN_DB, Math.min(0, Math.round((Number(v) || 0) * 2) / 2));
+            (out[pillar] ||= { lower: 0, roof: 0 })[ch] = n;
+        }
+        await db.ref('levels/trims').set(out);
+        conductorLog(`🎚️ Trims saved: ${Object.entries(out).map(([p, t]) => `${p.replace('PILLAR_', '')} ${t.lower}/${t.roof}`).join(', ')} (lower/roof dB)`, 'match');
+    }
+    function trimInputs() {
+        const v = {};
+        document.querySelectorAll('#level-table input[data-trim]').forEach(i => v[i.dataset.trim] = i.value);
+        return v;
+    }
+
+    function initLevelPanel() {
+        db.ref('levels/runs').on('value', s => { levelRuns = s.val() || {}; renderLevelPanel(); });
+        db.ref('levels/results').on('value', s => { levelResults = s.val() || {}; renderLevelPanel(); });
+        db.ref('levels/trims').on('value', s => { levelTrimsAll = s.val() || {}; renderLevelPanel(); });
+        document.getElementById('level-test-btn').onclick = () => startLevelTest().catch(e => { conductorLog(`❌ Level test: ${e.message}`, 'error'); alert(e.message); });
+        document.getElementById('level-results-btn').onclick = () => { document.getElementById('level-overlay').style.display = 'block'; renderLevelPanel(); };
+        document.getElementById('level-close-btn').onclick = () => { document.getElementById('level-overlay').style.display = 'none'; };
+        document.getElementById('level-balance-mode').onchange = renderLevelPanel;
+        document.getElementById('level-use-suggested-btn').onclick = () => {
+            document.querySelectorAll('#level-table input[data-trim]').forEach(i => {
+                const s = levelSuggested[i.dataset.trim];
+                if (s !== null && s !== undefined) i.value = s;
+            });
+        };
+        document.getElementById('level-zero-btn').onclick = () => document.querySelectorAll('#level-table input[data-trim]').forEach(i => i.value = 0);
+        document.getElementById('level-save-btn').onclick = () => saveLevelTrims(trimInputs()).catch(e => alert('Could not save trims: ' + e.message));
+        document.getElementById('level-clear-btn').onclick = async () => {
+            if (!confirm('Delete every level measurement (all positions)? Trims are kept.')) return;
+            await Promise.all([db.ref('levels/results').remove(), db.ref('levels/runs').remove(), db.ref('levels/current').remove()]);
+            levelExcluded.clear();
+            conductorLog('🗑 Level results cleared');
+        };
+    }
+
     // ==================== COMPLETE TUNING FLOW ====================
 
     // Pillar calibration: reset_pillar.html on each tablet plays its swoops and times the others.
@@ -1955,7 +2147,8 @@ pillar_config.json, visual_timeline.json) are handled by admin.html
     document.getElementById('stop-pillar-cal-btn').onclick = async () => {
         clearInterval(window.pillarCalTimer);
         await db.ref('tuning/current').remove();
-        conductorLog('⏹️ Pillar calibration stopped');
+        await db.ref('levels/current').remove().catch(() => {});   // also stops a level test
+        conductorLog('⏹️ Pillar calibration / level test stopped');
     };
     document.getElementById('stop-tuning-btn').onclick = stopTuning;
 
@@ -2165,6 +2358,7 @@ async function sendDeviceCommand(id, action) {
         await requireCrew();
         await loadSeatConfig();
         watchPillarSpots();
+        initLevelPanel();
         await loadTuningConfig();
         await loadMovements();
 
@@ -2192,5 +2386,43 @@ async function sendDeviceCommand(id, action) {
         stopHeartbeatMonitoring();
     });
 </script>
+
+<!-- LEVELS & TRIMS (opened from the Pillar Calibration section) -->
+ <style>
+    #level-table th, #level-table td { padding: 4px 8px; text-align: right; }
+    #level-table th { border-bottom: 1px solid #555; }
+    #level-table td { border-bottom: 1px solid #333; }
+    #level-table .l { text-align: left; }
+</style>
+<div id="level-overlay" style="display:none; position:fixed; inset:30px; z-index:9000; background:#1c1c1c; border:1px solid #00ffcc; border-radius:10px; padding:20px; overflow:auto; font-size:0.85rem;">
+    <div style="display:flex; justify-content:space-between; align-items:center;">
+        <h2 style="margin:0;">📊 Pillar Levels &amp; Trims</h2>
+        <button id="level-close-btn" class="secondary" style="width:auto;">✖ Close</button>
+    </div>
+    <p style="color:#aaa; margin:8px 0;">Levels are the averages of the checked positions, with each run's trims taken out (the speakers' own output).
+       Readings under 10 dB above the room noise, or clipped, are left out. Trims only turn speakers down, so the quietest speaker sets the target.
+       The 63 Hz column is for setting the sub knobs by hand: tablet-fed subs follow the pillar, so match them across pillars.</p>
+    <div style="display:flex; gap:20px; flex-wrap:wrap;">
+        <div style="flex:1; min-width:280px;">
+            <h3 style="color:#00ffcc; font-size:0.9rem;">Positions measured</h3>
+            <div id="level-positions" style="font-family:monospace;"></div>
+            <button id="level-clear-btn" class="danger" style="width:auto; margin-top:8px;">🗑 Clear all results</button>
+        </div>
+        <div style="flex:2; min-width:420px;">
+            <h3 style="color:#00ffcc; font-size:0.9rem;">Levels (dBFS at the mic) and trims (dB)
+                <select id="level-balance-mode" style="margin-left:10px; background:#111; color:#eee; border:1px solid #555;">
+                    <option value="all">Match every speaker</option>
+                    <option value="height">Match pillars, lower and roof separately</option>
+                </select></h3>
+            <table id="level-table" style="border-collapse:collapse; font-family:monospace; width:100%;"></table>
+            <div id="level-summary" style="margin-top:8px; color:#aaa;"></div>
+            <div class="btn-group" style="margin-top:10px;">
+                <button id="level-use-suggested-btn" class="secondary">⬇ Copy suggested trims</button>
+                <button id="level-zero-btn" class="secondary">0 Reset trims to 0</button>
+                <button id="level-save-btn" class="primary">💾 Save trims (pillars apply at once)</button>
+            </div>
+        </div>
+    </div>
+</div>
 </body>
 </html>

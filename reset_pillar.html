@@ -159,6 +159,12 @@
         <code>stagger</code>) while the others listen, then speaker delays are computed automatically.
     </div>
 
+    <div class="section-title">🔈 Level Test</div>
+    <div id="level-panel" class="small-text" style="background:#0a0a0a; border-radius:12px; padding:10px; margin:10px 0;">
+        Tap anywhere on this page once to enable sound for the conductor's <b>LEVEL TEST</b>.
+        <div id="level-status" style="margin-top:6px; color:#88ffcc;">Audio not enabled yet</div>
+    </div>
+
     <div class="log" id="log-panel">
         <div class="log-entry">📡 waiting for pillar configuration...</div>
     </div>
@@ -190,7 +196,7 @@
     // Each pillar plays its swoop this many times per run; every listener takes the median of
     // its own measurements, so one smeared match is outvoted.
     const CAL_ROUNDS = 4;
-    const RESET_PILLAR_BUILD = '2026-11-18a';
+    const RESET_PILLAR_BUILD = '2026-12-23a';
     const EDGE_MARGIN_MS = 5;         // reject a match that touches the search window's edge
 
     // Game over: require at least this many distinct listeners per target, and
@@ -712,8 +718,10 @@
             db.ref(`devices/${myId}`).update({
                 uid: SO.uid ? SO.uid() : null,
                 lastSeen: SO.now(),
-                status: calRun.active ? 'CALIBRATING' : 'ACTIVE',
+                status: calRun.active ? 'CALIBRATING' : (levelRun.active ? 'LEVEL_TEST' : 'ACTIVE'),
                 type: 'pillar',
+                page: 'reset_pillar',
+                levelReady: !!(audioCtx && audioCtx.state === 'running'),
                 x: pillarData[myId]?.x || 0,
                 y: pillarData[myId]?.y || 0,
                 speakerDelay: pillarData[myId]?.speakerDelayMs,
@@ -884,6 +892,7 @@
             const cue = snap.val();
             if (!cue || cue.action !== 'KILL') return;
             if (!(cue.triggerTime > since - 5000)) return;
+            stopLevelTest('KILL from conductor');
             abortCalibration('KILL from conductor');
         });
     }
@@ -1314,6 +1323,173 @@
         addLog(`🔊 Tuning listener attached at ${new Date().toLocaleTimeString()}`, 'info');
     }
 
+
+    // =============================================================
+    //  LEVEL TEST
+    //  The conductor writes a schedule to levels/current: a list of steps, each one pillar
+    //  playing band-limited noise on one channel (lower = left output, roof = right output)
+    //  at a set time. A laptop running level_meter.html records the room and reports the
+    //  level of each step. Trims from levels/trims/<pillar> are applied here, the same way
+    //  epillar applies them in the show, so a repeat test shows the effect of a change.
+    //  The swoop calibration does not use this path and is not affected by trims.
+    // =============================================================
+    const LEVEL_Q = 1.414;               // about one octave
+    const LEVEL_LATE_LIMIT_MS = 200;     // a step this late is skipped (the meter would measure silence)
+    const levelRun = { active: false, runId: null, sources: [], timer: null };
+    let levelTrims = { lower: 0, roof: 0 };
+    let levelStage = null;               // { input, gains: [lower, roof], ch: [toLower, toRoof] }
+    const bandNoiseCache = {};           // `${hz}|${durMs}|${sr}` -> Promise<AudioBuffer>
+    const levelStatusEl = document.getElementById('level-status');
+    const dbToGain = db_ => Math.pow(10, db_ / 20);
+
+    function setLevelStatus(text) { if (levelStatusEl) levelStatusEl.innerText = text; }
+
+    // trim stage: 2-channel input -> split -> per-channel trim -> merge -> speakers
+    function ensureLevelStage() {
+        if (levelStage) return levelStage;
+        const ctx = audioCtx;
+        const input = ctx.createGain();
+        input.channelCount = 2; input.channelCountMode = 'explicit'; input.channelInterpretation = 'speakers';
+        const split = ctx.createChannelSplitter(2);
+        const merge = ctx.createChannelMerger(2);
+        const gains = [ctx.createGain(), ctx.createGain()];
+        input.connect(split);
+        gains.forEach((g, k) => { split.connect(g, k); g.connect(merge, 0, k); });
+        merge.connect(ctx.destination);
+        // per-channel feeds for the test signal: a mono source into input k of a merger
+        const route = ctx.createChannelMerger(2);
+        route.connect(input);
+        const ch = [ctx.createGain(), ctx.createGain()];
+        ch.forEach((g, k) => g.connect(route, 0, k));
+        levelStage = { input, gains, ch };
+        applyLevelTrims();
+        return levelStage;
+    }
+
+    function applyLevelTrims() {
+        if (!levelStage) return;
+        const t = audioCtx.currentTime;
+        levelStage.gains[0].gain.setTargetAtTime(dbToGain(levelTrims.lower || 0), t, 0.02);
+        levelStage.gains[1].gain.setTargetAtTime(dbToGain(levelTrims.roof || 0), t, 0.02);
+    }
+
+    // Band-limited noise, one octave around hz, normalized to rmsTarget, with 20 ms fades.
+    function makeBandNoise(hz, durMs, rmsTarget) {
+        const sr = audioCtx.sampleRate;
+        const key = `${hz}|${durMs}|${sr}`;
+        if (!bandNoiseCache[key]) bandNoiseCache[key] = (async () => {
+            const n = Math.round(sr * durMs / 1000);
+            const pad = Math.round(sr * 0.2);              // filter settling, cut off afterwards
+            const off = new OfflineAudioContext(1, n + pad, sr);
+            const white = off.createBuffer(1, n + pad, sr);
+            const w = white.getChannelData(0);
+            for (let i = 0; i < w.length; i++) w[i] = Math.random() * 2 - 1;
+            const src = off.createBufferSource(); src.buffer = white;
+            const f1 = off.createBiquadFilter(); f1.type = 'bandpass'; f1.frequency.value = hz; f1.Q.value = LEVEL_Q;
+            const f2 = off.createBiquadFilter(); f2.type = 'bandpass'; f2.frequency.value = hz; f2.Q.value = LEVEL_Q;
+            src.connect(f1); f1.connect(f2); f2.connect(off.destination);
+            src.start();
+            const rendered = (await off.startRendering()).getChannelData(0).subarray(pad);
+            let sum = 0; for (let i = 0; i < rendered.length; i++) sum += rendered[i] * rendered[i];
+            const rms = Math.sqrt(sum / rendered.length) || 1;
+            const out = audioCtx.createBuffer(1, n, sr);
+            const o = out.getChannelData(0);
+            const k = rmsTarget / rms, fade = Math.round(sr * 0.02);
+            for (let i = 0; i < n; i++) {
+                const env = Math.min(1, i / fade, (n - 1 - i) / fade);
+                o[i] = Math.max(-0.99, Math.min(0.99, rendered[i] * k * env));
+            }
+            return out;
+        })();
+        return bandNoiseCache[key];
+    }
+
+    function stopLevelTest(reason) {
+        if (levelRun.timer) { clearTimeout(levelRun.timer); levelRun.timer = null; }
+        const had = levelRun.sources.length;
+        const t = audioCtx ? audioCtx.currentTime : 0;
+        levelRun.sources.forEach(s => { try { s.stop(t + 0.02); } catch (e) {} });
+        levelRun.sources = [];
+        if (levelRun.active) {
+            levelRun.active = false;
+            addLog(`⏹️ ${reason}: level test stopped${had ? '' : ' (nothing scheduled)'}`, 'info');
+            setLevelStatus(`Stopped (${reason})`);
+        }
+    }
+
+    async function runLevelTest(run) {
+        stopLevelTest('new level test');
+        const mine = (run.steps || []).filter(s => s.pillar === myId);
+        levelRun.runId = run.runId;
+        if (!mine.length) { addLog(`🔈 Level test ${run.runId}: no steps for ${myId}`, 'info'); return; }
+        if (calRun.active) {
+            addLog(`❌ Level test refused: a calibration run is in progress`, 'error');
+            setLevelStatus('Refused: calibration in progress');
+            return;
+        }
+        if (!audioCtx || audioCtx.state !== 'running') {
+            addLog(`❌ Level test: sound is not enabled on ${myId}. Tap the screen, then run the test again.`, 'error');
+            setLevelStatus('❌ Tap the screen to enable sound, then rerun');
+            return;
+        }
+        levelRun.active = true;
+        const stage = ensureLevelStage();
+        const levelGain = dbToGain(run.levelDb ?? -20) / 0.1;   // buffers are made at 0.1 RMS (-20 dBFS)
+        let scheduled = 0, skipped = 0;
+        for (const step of mine) {
+            const buf = await makeBandNoise(step.hz, step.durMs, 0.1);
+            if (!levelRun.active || levelRun.runId !== run.runId) return;   // replaced or stopped while preparing
+            const chIdx = step.ch === 'roof' ? 1 : 0;
+            const r = SO.audio.playAt(audioCtx, buf, run.startAt + step.t0, {
+                leadMs: mySpeakerDelay, joinLate: false, lateLimitMs: LEVEL_LATE_LIMIT_MS,
+                gain: levelGain, destination: stage.ch[chIdx]
+            });
+            if (r.skipped) { skipped++; addLog(`⚠️ Level step ${step.i} (${step.ch} ${step.hz} Hz) skipped: ${r.reason}`, 'warn'); continue; }
+            levelRun.sources.push(r.source);
+            scheduled++;
+        }
+        const endAt = run.startAt + Math.max(...mine.map(s => s.t0 + s.durMs));
+        addLog(`🔈 Level test ${run.runId}: ${scheduled} step(s) scheduled for ${myId}` +
+               `${skipped ? `, ${skipped} skipped` : ''} at ${run.levelDb ?? -20} dBFS; trims lower ${levelTrims.lower || 0} dB, roof ${levelTrims.roof || 0} dB`,
+               skipped ? 'warn' : 'success');
+        setLevelStatus(`Playing level test (${scheduled} steps)…`);
+        levelRun.timer = setTimeout(() => {
+            levelRun.active = false; levelRun.sources = []; levelRun.timer = null;
+            addLog(`🔈 Level test ${run.runId} finished on ${myId}`, 'info');
+            setLevelStatus(`Last test finished ${new Date().toLocaleTimeString()}`);
+        }, Math.max(0, endAt - SO.now()) + 500);
+    }
+
+    function watchLevelTests() {
+        db.ref(`levels/trims/${myId}`).on('value', snap => {
+            const t = snap.val() || {};
+            levelTrims = { lower: Number(t.lower) || 0, roof: Number(t.roof) || 0 };
+            applyLevelTrims();
+            addLog(`🎚️ Trims for ${myId}: lower ${levelTrims.lower} dB, roof ${levelTrims.roof} dB`, 'info');
+        }, e => addLog(`⚠️ Cannot read levels/trims (${e.code || e.message}): check the database rules`, 'warn'));
+        let firstValue = true;
+        db.ref('levels/current').on('value', snap => {
+            const run = snap.val();
+            const first = firstValue; firstValue = false;
+            if (!run || !run.startAt) {
+                if (!first && levelRun.active) stopLevelTest('stopped by the conductor');
+                return;
+            }
+            if (run.runId === levelRun.runId) return;
+            if (run.startAt + Math.max(0, ...(run.steps || []).map(s => s.t0 + s.durMs)) < SO.now()) {
+                if (!first) addLog(`⏭️ Level test ${run.runId} already over`, 'info');
+                levelRun.runId = run.runId;
+                return;
+            }
+            runLevelTest(run).catch(e => addLog(`❌ Level test failed: ${e.message}`, 'error'));
+        }, e => addLog(`⚠️ Cannot read levels/current (${e.code || e.message}): check the database rules`, 'warn'));
+        // Any tap enables sound (browsers only start audio after a user gesture)
+        document.body.addEventListener('click', async () => {
+            await ensureAudioContext();
+            setLevelStatus(audioCtx.state === 'running' ? '✅ Sound enabled: ready for a level test' : `Audio state: ${audioCtx.state}`);
+        });
+    }
+
     // =============================================================
     //  INIT
     // =============================================================
@@ -1349,6 +1525,7 @@
         }
         startHeartbeat();
         watchKill();
+        watchLevelTests();
         listenForCommands();
         renderCards();
         initLogging();

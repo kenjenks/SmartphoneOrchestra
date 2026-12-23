@@ -170,7 +170,7 @@
     // Constants
     const HEARTBEAT_INTERVAL_MS = 10000;
 
-    const EPILLAR_BUILD = '2026-11-18c';
+    const EPILLAR_BUILD = '2026-12-23a';
 
     // ==================== UTILITY FUNCTIONS ====================
     // Log lines go to the console and to device_logs/<pillar>, so they show in the conductor's
@@ -392,7 +392,7 @@
         const sourceStartServer = startTime - speakerDelay;          // when the source must start
 
         // Shared scheduler (config.js): audio-clock start, joins part-way if late, skips if > 5 s late
-        const r = SO.audio.playAt(audioCtx, buffer, startTime, { leadMs: speakerDelay, gain: 1.0 });
+        const r = SO.audio.playAt(audioCtx, buffer, startTime, { leadMs: speakerDelay, gain: 1.0, destination: trimInput() });
         if (r.skipped) {
             log(`❌ Cue skipped (${type}): ${r.reason}`);
             return;
@@ -694,7 +694,7 @@
             if (showPlaying.get(name) !== entry) return;   // stopped or restarted while loading
             const heardAt = cue.startTime + part.timeSec * 1000;   // server ms when it should be heard
             const r = SO.audio.playAt(audioCtx, buffer, heardAt, {
-                leadMs: speakerDelay, gain: 1.0,
+                leadMs: speakerDelay, gain: 1.0, destination: trimInput(),
                 lateLimitMs: buffer.duration * 1000   // join late rather than stay silent
             });
             if (r.skipped) {
@@ -755,6 +755,42 @@
             if (!entry.played && entry.over !== parts.length) log(`⚠️ "${name}": no pillar audio could be played`, 'warn');
             else log(`🔊 Pillar ${mySeat.id} FINISHED playing "${name}"`);
         }
+    }
+
+    // ==================== SPEAKER TRIMS ====================
+    // Per-speaker level trims from the conductor's level balance (levels/trims/<pillar> =
+    // { lower, roof } dB; lower = left output, roof = right output). Applied live, so a change
+    // is heard at once. A mono file is spread to both speakers first, as before.
+    let trimStage = null;
+    let speakerTrims = { lower: 0, roof: 0 };
+    function trimInput() {
+        if (!audioCtx) return undefined;
+        if (!trimStage) {
+            const input = audioCtx.createGain();
+            input.channelCount = 2; input.channelCountMode = 'explicit'; input.channelInterpretation = 'speakers';
+            const split = audioCtx.createChannelSplitter(2), merge = audioCtx.createChannelMerger(2);
+            const gains = [audioCtx.createGain(), audioCtx.createGain()];
+            input.connect(split);
+            gains.forEach((g, k) => { split.connect(g, k); g.connect(merge, 0, k); });
+            merge.connect(audioCtx.destination);
+            trimStage = { input, gains };
+            applySpeakerTrims();
+        }
+        return trimStage.input;
+    }
+    function applySpeakerTrims() {
+        if (!trimStage) return;
+        const t = audioCtx.currentTime, g = d => Math.pow(10, (Number(d) || 0) / 20);
+        trimStage.gains[0].gain.setTargetAtTime(g(speakerTrims.lower), t, 0.02);
+        trimStage.gains[1].gain.setTargetAtTime(g(speakerTrims.roof), t, 0.02);
+    }
+    function watchSpeakerTrims() {
+        db.ref(`levels/trims/${mySeat.id}`).on('value', snap => {
+            const t = snap.val() || {};
+            speakerTrims = { lower: Number(t.lower) || 0, roof: Number(t.roof) || 0 };
+            applySpeakerTrims();
+            log(`🎚️ Speaker trims: lower ${speakerTrims.lower} dB, roof ${speakerTrims.roof} dB`);
+        }, e => log(`⚠️ Cannot read levels/trims (${e.code || e.message}); playing without trims`));
     }
 
     // ==================== AUDIO CONTEXT ====================
@@ -844,6 +880,8 @@
 
         setTimeout(() => playTestTone(), 500);
 
+        trimInput();
+        watchSpeakerTrims();
         listenForTuning();
         listenForShowMovement();
         listenForCommands();

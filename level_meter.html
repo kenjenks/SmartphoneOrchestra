@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<!--
+level_meter.html
+
+Runs on the laptop, with a USB measurement mic (e.g. Dayton Audio UMM-6), to balance the
+pillar speakers. Carry the laptop to a seat, type where it is, and press LEVEL TEST on the
+conductor: each pillar plays band-limited noise on its lower and roof speakers in turn, and
+this page measures each step and writes the levels to levels/results. The conductor averages
+the seats you measured and suggests per-speaker trims.
+
+Optional: paste the mic's calibration file so readings in different bands (bass vs mids) can
+be compared; balancing one band across pillars doesn't need it.
+-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Level Meter – SmartphoneOrchestra</title>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
+    <script src="config.js?v=2026-11-18a"></script>
+    <style>
+        body { background: #111; color: #eee; font-family: 'Segoe UI', sans-serif; margin: 0; padding: 20px; }
+        .card { max-width: 860px; margin: 0 auto; background: #1c1c1c; border-radius: 12px; padding: 20px; }
+        h1 { color: #00ffcc; font-size: 1.3rem; margin: 0 0 12px; display: flex; justify-content: space-between; }
+        h1 small { color: #888; font-size: 0.75rem; font-weight: normal; }
+        label { display: block; font-size: 0.85rem; color: #aaa; margin: 12px 0 4px; }
+        input, select, textarea { width: 100%; box-sizing: border-box; background: #000; color: #eee; border: 1px solid #444; border-radius: 6px; padding: 8px; font-size: 0.95rem; }
+        textarea { font-family: monospace; font-size: 0.75rem; height: 70px; }
+        button { background: #00ffcc; color: #000; border: none; border-radius: 6px; padding: 10px 16px; font-weight: bold; cursor: pointer; margin-top: 12px; }
+        button:disabled { background: #444; color: #888; cursor: default; }
+        .row { display: flex; gap: 12px; }
+        .row > div { flex: 1; }
+        #meter { height: 22px; background: #000; border-radius: 6px; margin-top: 12px; position: relative; overflow: hidden; }
+        #meter-bar { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: linear-gradient(90deg, #0a6, #0fc 70%, #fc0 90%, #f33); }
+        #meter-text { position: absolute; right: 8px; top: 2px; font-family: monospace; font-size: 0.8rem; }
+        #status { margin-top: 12px; padding: 10px; background: #0a0a0a; border-radius: 6px; font-size: 0.9rem; }
+        table { width: 100%; border-collapse: collapse; margin-top: 12px; font-family: monospace; font-size: 0.8rem; }
+        th, td { padding: 4px 6px; border-bottom: 1px solid #333; text-align: right; }
+        th:first-child, td:first-child { text-align: left; }
+        .warn { color: #fc0; } .bad { color: #f66; } .ok { color: #8fc; }
+        .log { margin-top: 12px; max-height: 180px; overflow-y: auto; background: #000; border-radius: 6px; padding: 8px; font-family: monospace; font-size: 0.75rem; }
+    </style>
+</head>
+<body>
+<div class="card">
+    <h1>🎚️ Level Meter <small id="build"></small></h1>
+
+    <div class="row">
+        <div>
+            <label for="mic-select">Microphone</label>
+            <select id="mic-select"><option value="">(enable the mic to list devices)</option></select>
+        </div>
+        <div>
+            <label for="pos-input">Where is the mic? (seat or spot)</label>
+            <input id="pos-input" placeholder="e.g. H5 center">
+        </div>
+    </div>
+    <button id="mic-btn">🎤 Enable microphone</button>
+
+    <div id="meter"><div id="meter-bar"></div><span id="meter-text">— dBFS</span></div>
+
+    <label for="cal-input">Mic calibration file (optional: paste the text; lines of "frequency dB")</label>
+    <textarea id="cal-input" placeholder="&quot;Sens Factor =-1.23dB, SERNO: 1234567&quot;&#10;20.0 -0.85&#10;25.0 -0.60&#10;..."></textarea>
+
+    <div id="status">Enable the mic, type where it is, then press 🔈 LEVEL TEST on the conductor.</div>
+
+    <table id="result-table"></table>
+    <div class="log" id="log"></div>
+</div>
+
+<script>
+    const LEVEL_METER_BUILD = '2026-12-23a';
+    const db = SO.db;
+    const METER_ID = 'LEVEL_METER';
+    const Q = 1.414;                 // same octave band the pillars play
+    const SETTLE_MS = 250;           // skip the start of each step (mic latency, filter settling, room build-up)
+    const TAIL_MS = 100;             // and its end
+    const SNR_WARN_DB = 10;
+    const BAD_KEY = /[.$#\[\]\/]/g;
+
+    let audioCtx = null, micStream = null, analyser = null;
+    let lastRunId = null, busy = false;
+    let cal = null;                  // [[hz, dB], ...] sorted
+
+    const $ = id => document.getElementById(id);
+    document.getElementById('build').innerText = `build ${LEVEL_METER_BUILD}`;
+
+    function log(msg, cls = '') {
+        const el = document.createElement('div');
+        if (cls) el.className = cls;
+        el.textContent = `${new Date().toLocaleTimeString()} ${msg}`;
+        $('log').prepend(el);
+        console.log(msg);
+    }
+    function status(html) { $('status').innerHTML = html; }
+
+    // ---------------------------------------------------------------- calibration file
+    function parseCal(text) {
+        const pts = [];
+        for (const line of text.split(/\r?\n/)) {
+            const m = line.trim().match(/^([0-9.]+)[\s,;\t]+(-?[0-9.]+)/);
+            if (m) pts.push([parseFloat(m[1]), parseFloat(m[2])]);
+        }
+        pts.sort((a, b) => a[0] - b[0]);
+        return pts.length >= 2 ? pts : null;
+    }
+    function calAt(hz) {           // mic response deviation at hz (dB), interpolated in log frequency
+        if (!cal) return 0;
+        if (hz <= cal[0][0]) return cal[0][1];
+        if (hz >= cal[cal.length - 1][0]) return cal[cal.length - 1][1];
+        for (let i = 1; i < cal.length; i++) {
+            if (cal[i][0] >= hz) {
+                const [f0, d0] = cal[i - 1], [f1, d1] = cal[i];
+                const t = Math.log(hz / f0) / Math.log(f1 / f0);
+                return d0 + t * (d1 - d0);
+            }
+        }
+        return 0;
+    }
+    $('cal-input').value = localStorage.getItem('levelMeterCal') || '';
+    $('pos-input').value = localStorage.getItem('levelMeterPos') || '';
+    function updateCal() {
+        cal = parseCal($('cal-input').value);
+        try { localStorage.setItem('levelMeterCal', $('cal-input').value); } catch (e) {}
+    }
+    $('cal-input').addEventListener('input', updateCal);
+    $('pos-input').addEventListener('input', () => { try { localStorage.setItem('levelMeterPos', $('pos-input').value); } catch (e) {} });
+    updateCal();
+
+    // ---------------------------------------------------------------- DSP
+    // RBJ band-pass (0 dB peak), run twice: the same response as the pillar's test signal.
+    function bandpass(x, sr, hz) {
+        const w0 = 2 * Math.PI * hz / sr, alpha = Math.sin(w0) / (2 * Q), cos = Math.cos(w0);
+        const a0 = 1 + alpha;
+        const b0 = alpha / a0, b2 = -alpha / a0, a1 = -2 * cos / a0, a2 = (1 - alpha) / a0;
+        let y = x;
+        for (let pass = 0; pass < 2; pass++) {
+            const out = new Float32Array(y.length);
+            let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+            for (let i = 0; i < y.length; i++) {
+                const xi = y[i];
+                const yi = b0 * xi + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1; x1 = xi; y2 = y1; y1 = yi;
+                out[i] = yi;
+            }
+            y = out;
+        }
+        return y;
+    }
+    function rmsDb(x, i0, i1) {
+        i0 = Math.max(0, i0); i1 = Math.min(x.length, i1);
+        if (i1 - i0 < 64) return null;
+        let s = 0; for (let i = i0; i < i1; i++) s += x[i] * x[i];
+        return 10 * Math.log10(s / (i1 - i0) + 1e-20);
+    }
+    function peakOf(x, i0, i1) {
+        let p = 0; for (let i = Math.max(0, i0); i < Math.min(x.length, i1); i++) p = Math.max(p, Math.abs(x[i]));
+        return p;
+    }
+
+    // Levels of every step of a run, from one recording. Pure function: tested in node.
+    function analyzeRun(run, rec) {
+        const sr = rec.sampleRate;
+        const idx = serverMs => Math.round((serverMs - rec.startServerMs) / 1000 * sr);
+        const hzList = [...new Set(run.steps.map(s => s.hz))];
+        const filtered = {};
+        for (const hz of hzList) filtered[hz] = bandpass(rec.samples, sr, hz);
+        const noise = {};
+        if (run.noise) {
+            const a = idx(run.startAt + run.noise.t0 + SETTLE_MS), b = idx(run.startAt + run.noise.t0 + run.noise.durMs - TAIL_MS);
+            for (const hz of hzList) noise[hz] = rmsDb(filtered[hz], a, b);
+        }
+        const steps = {};
+        for (const s of run.steps) {
+            const a = idx(run.startAt + s.t0 + SETTLE_MS), b = idx(run.startAt + s.t0 + s.durMs - TAIL_MS);
+            const level = rmsDb(filtered[s.hz], a, b);
+            if (level === null) { steps[s.i] = { missing: true }; continue; }
+            const n = noise[s.hz];
+            const clip = peakOf(rec.samples, a, b) > 0.98;
+            steps[s.i] = {
+                db: Math.round((level - calAt(s.hz)) * 10) / 10,
+                snr: n === null || n === undefined ? null : Math.round((level - n) * 10) / 10,
+                clip
+            };
+        }
+        const noiseOut = {};
+        for (const hz of hzList) if (noise[hz] !== null && noise[hz] !== undefined) noiseOut[hz] = Math.round((noise[hz] - calAt(hz)) * 10) / 10;
+        return { steps, noise: noiseOut };
+    }
+
+    // ---------------------------------------------------------------- microphone
+    async function listMics() {
+        const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+        const sel = $('mic-select'), keep = sel.value || localStorage.getItem('levelMeterMic') || '';
+        sel.innerHTML = devs.map(d => `<option value="${d.deviceId}">${d.label || 'Microphone ' + d.deviceId.slice(0, 6)}</option>`).join('');
+        if (devs.some(d => d.deviceId === keep)) sel.value = keep;
+    }
+    async function openMic(deviceId) {
+        if (!audioCtx) audioCtx = new AudioContext();
+        if (audioCtx.state === 'suspended') await audioCtx.resume();
+        if (micStream) micStream.getTracks().forEach(t => t.stop());
+        micStream = await navigator.mediaDevices.getUserMedia({
+            audio: { deviceId: deviceId ? { exact: deviceId } : undefined, echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 }
+        });
+        const track = micStream.getAudioTracks()[0];
+        const st = track.getSettings ? track.getSettings() : {};
+        if (st.autoGainControl || st.noiseSuppression || st.echoCancellation)
+            log(`⚠️ The browser kept some processing on (AGC ${st.autoGainControl}, NS ${st.noiseSuppression}, EC ${st.echoCancellation}); readings may be off`, 'warn');
+        const src = audioCtx.createMediaStreamSource(micStream);
+        analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+        src.connect(analyser);
+        log(`🎤 ${track.label || 'microphone'} at ${audioCtx.sampleRate} Hz`, 'ok');
+        try { localStorage.setItem('levelMeterMic', deviceId || ''); } catch (e) {}
+        SO.audio.prepareRecorder(audioCtx).catch(() => {});
+    }
+    function drawMeter() {
+        if (analyser) {
+            const buf = new Float32Array(analyser.fftSize);
+            analyser.getFloatTimeDomainData(buf);
+            let s = 0; for (const v of buf) s += v * v;
+            const dbfs = 10 * Math.log10(s / buf.length + 1e-20);
+            $('meter-bar').style.width = `${Math.max(0, Math.min(100, (dbfs + 80) / 80 * 100))}%`;
+            $('meter-text').innerText = `${dbfs.toFixed(1)} dBFS`;
+        }
+        requestAnimationFrame(drawMeter);
+    }
+
+    $('mic-btn').onclick = async () => {
+        try {
+            await openMic($('mic-select').value || localStorage.getItem('levelMeterMic') || undefined);
+            await listMics();
+            $('mic-btn').innerText = '🎤 Microphone on (change device above)';
+            status('✅ Ready. Press <b>🔈 LEVEL TEST</b> on the conductor.');
+        } catch (e) { log(`❌ Microphone: ${e.message}`, 'bad'); }
+    };
+    $('mic-select').onchange = async () => { if (micStream) { try { await openMic($('mic-select').value); } catch (e) { log(`❌ ${e.message}`, 'bad'); } } };
+
+    // ---------------------------------------------------------------- runs
+    async function handleRun(run) {
+        if (busy) { log('⚠️ A new level test arrived while measuring the last one: ignored', 'warn'); return; }
+        if (!micStream) { log(`❌ Level test ${run.runId} started but the mic is off`, 'bad'); status('❌ Mic is off: enable it and run the test again.'); return; }
+        const pos = $('pos-input').value.trim();
+        if (!pos) { log('❌ Type where the mic is, then run the test again', 'bad'); status('❌ Type where the mic is, then run the test again.'); return; }
+        busy = true;
+        try {
+            const end = Math.max(run.noise ? run.noise.t0 + run.noise.durMs : 0, ...run.steps.map(s => s.t0 + s.durMs));
+            const startServerMs = run.startAt - 300, durationMs = end + 600;
+            const wait = startServerMs - 1000 - SO.now();
+            status(`⏺️ Level test ${run.runId}: recording at <b>${pos}</b> in ${Math.max(0, Math.round((wait + 1000) / 1000))} s for ${Math.round(durationMs / 1000)} s. Keep quiet.`);
+            if (wait > 0) await new Promise(r => setTimeout(r, wait));
+            const rec = await SO.audio.record(audioCtx, micStream, { startServerMs, durationMs });
+            const res = analyzeRun(run, rec);
+            const key = `${pos.replace(BAD_KEY, '_')}_${Date.now()}`;
+            await db.ref(`levels/results/${run.runId}/${key}`).set({
+                pos, at: SO.now(), meter: METER_ID, build: LEVEL_METER_BUILD,
+                cal: !!cal, steps: res.steps, noise: res.noise
+            });
+            showResults(run, res, pos);
+            const low = Object.values(res.steps).filter(s => s.snr !== null && s.snr < SNR_WARN_DB).length;
+            const clip = Object.values(res.steps).filter(s => s.clip).length;
+            status(`✅ Saved ${pos}. ${low ? `<span class="warn">${low} step(s) under ${SNR_WARN_DB} dB above the noise.</span> ` : ''}` +
+                   `${clip ? `<span class="bad">${clip} step(s) clipped the mic: turn its gain down.</span> ` : ''}Move to the next spot and run again.`);
+            log(`✅ ${pos}: ${run.steps.length} steps measured`, 'ok');
+        } catch (e) {
+            log(`❌ Level test failed: ${e.message}`, 'bad');
+            status(`❌ ${e.message}`);
+        } finally { busy = false; }
+    }
+
+    function showResults(run, res, pos) {
+        const rows = run.steps.map(s => {
+            const r = res.steps[s.i] || {};
+            const cls = r.clip ? 'bad' : (r.snr !== null && r.snr < SNR_WARN_DB ? 'warn' : '');
+            return `<tr class="${cls}"><td>${s.pillar.replace('PILLAR_', '')} ${s.ch}</td><td>${s.hz} Hz</td>` +
+                   `<td>${r.db ?? '—'}</td><td>${r.snr ?? '—'}</td><td>${r.clip ? 'CLIP' : ''}</td></tr>`;
+        }).join('');
+        $('result-table').innerHTML = `<tr><th>${pos}</th><th>band</th><th>dBFS</th><th>above noise</th><th></th></tr>${rows}`;
+    }
+
+    function watchRuns() {
+        let first = true;
+        db.ref('levels/current').on('value', snap => {
+            const run = snap.val();
+            const wasFirst = first; first = false;
+            if (!run || !run.runId || run.runId === lastRunId) return;
+            lastRunId = run.runId;
+            if (wasFirst && run.startAt < SO.now()) return;   // an old run, left in the database
+            if (run.startAt + 60000 * 5 < SO.now()) return;
+            handleRun(run);
+        }, e => log(`❌ Cannot read levels/current (${e.code || e.message}): check the database rules`, 'bad'));
+    }
+
+    window.onload = async () => {
+        try { await SO.requireCrew(); } catch (e) { return; }
+        try { await SO.clock.sync({ deviceId: METER_ID }); } catch (e) { log(`⚠️ Clock sync failed: ${e.message}`, 'warn'); }
+        const st = SO.clock.status;
+        if (st) log(`⏱️ Clock measured: ±${st.uncertaintyMs} ms`);
+        watchRuns();
+        requestAnimationFrame(drawMeter);
+        if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) listMics().catch(() => {});
+        log(`🚀 Level meter ready (build ${LEVEL_METER_BUILD}, config.js ${SO.BUILD})`);
+    };
+</script>
+</body>
+</html>
