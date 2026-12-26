@@ -8,7 +8,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
-    <script src="config.js?v=2026-11-18a"></script>
+    <script src="config.js?v=2026-12-25a"></script>
 
     <style>
         body {
@@ -767,8 +767,9 @@
 
     // The patron phone listens for each pillar during its calibration window and lines the
     // recording up against a copy of what that pillar plays (the "template"). So the template
-    // must come from the file the pillar actually plays during tuning: its pillar_config
-    // audioUrl (epillar.html plays that). tuning_mode assets.pillars is only a fallback.
+    // must come from the file the pillar actually plays during tuning. epillar.html plays the
+    // track from tuning_mode.json (assets.pillars, sent as tuning/current.pillars), falling back
+    // to pillar_config's audioUrl only if that is missing. Same order here.
     // Load each track, keep only its window, and let the full track go (not cached).
     let pillarTemplatesLoading = null;
     function loadPillarTemplates() {
@@ -778,12 +779,11 @@
             for (const win of pillarWindows) {
                 const pillarId = win.pillar_id;
                 if (pillarTemplates[pillarId]) continue;
-                const played = pillarData[pillarId]?.audioUrl;
                 const listed = pillarUrls[pillarId.replace('PILLAR_', '')];
-                const url = played || listed;
-                if (!url) { log(`⚠️ Cannot extract template for ${pillarId}: no audioUrl in pillar_config or tuning_mode`, 'warn'); continue; }
-                if (!played) log(`⚠️ ${pillarId}: no audioUrl in pillar_config; using tuning_mode's track for the template`, 'warn');
-                else if (listed && listed !== played) log(`⚠️ ${pillarId}: tuning_mode lists ${listed.split('/').pop()}, but the pillar plays ${played.split('/').pop()}; using what it plays`, 'warn');
+                const fallback = pillarData[pillarId]?.audioUrl;
+                const url = listed || fallback;
+                if (!url) { log(`⚠️ Cannot extract template for ${pillarId}: no track in tuning_mode (assets.pillars) or pillar_config`, 'warn'); continue; }
+                if (!listed) log(`⚠️ ${pillarId}: no track in tuning_mode; using pillar_config's audioUrl for the template`, 'warn');
                 try {
                     const res = await fetch(url);
                     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1777,7 +1777,7 @@
     }
 
     // ---- Commands from the conductor's seat-map menu (devices/<seat>/command) ----
-    const DEVICEDIST_BUILD = '2026-11-18e';
+    const DEVICEDIST_BUILD = '2026-12-25a';
     const pageStartedAt = SO.now();
     let lastCommandNonce = null;
     function listenForCommands() {
@@ -2788,7 +2788,7 @@
 
     window.onload = async () => {
         log(`🚀 Loading... (devicedist build ${DEVICEDIST_BUILD}, config.js build ${SO.BUILD || "old"})`);
-        if (SO.BUILD !== "2026-11-18a") { log(`⚠️ config.js is build ${SO.BUILD || "old"}, this page needs 2026-11-18a: reload`, "warn"); SO.showWarning("build", [`This phone has an old copy of config.js (${SO.BUILD || "old"}). Close this tab and open the link again.`]); }
+        if (SO.BUILD !== "2026-12-25a") { log(`⚠️ config.js is build ${SO.BUILD || "old"}, this page needs 2026-12-25a: reload`, "warn"); SO.showWarning("build", [`This phone has an old copy of config.js (${SO.BUILD || "old"}). Close this tab and open the link again.`]); }
         try {
             await SO.signIn();   // anonymous: lets the database rules tie this seat to this phone
             await resolveIdentity();
@@ -2802,7 +2802,7 @@
             masterGain = audioCtx.createGain();
             masterGain.gain.value = MASTER_PLAYBACK_GAIN;
             masterGain.connect(audioCtx.destination);
-            await loadPillarData();   // first: the pillar templates need each pillar's audioUrl
+            await loadPillarData();   // first: pillar positions and delays (and the audioUrl fallback)
             await preloadAssets();
 
             // URL override for speaker/mic delays

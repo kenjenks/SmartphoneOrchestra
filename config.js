@@ -269,8 +269,11 @@
             if (seen.has(p.id)) errors.push(`${name}: listed twice.`);
             seen.add(p.id);
             if (!isNum(p.x) || !isNum(p.y)) errors.push(`${name}: x and y must be numbers (metres).`);
-            if (typeof p.audioUrl !== 'string' || !/^https:\/\//.test(p.audioUrl))
-                errors.push(`${name}: missing audioUrl (ePillar cannot activate without it).`);
+            // audioUrl is optional: pillar tuning tracks now come from tuning_mode.json (assets.pillars).
+            // An audioUrl here is only a fallback for a tuning_mode without that pillar's track.
+            if (p.audioUrl !== undefined && p.audioUrl !== null && p.audioUrl !== '' &&
+                (typeof p.audioUrl !== 'string' || !/^https:\/\//.test(p.audioUrl)))
+                errors.push(`${name}: audioUrl must be an https:// URL (or leave it out: tuning tracks come from tuning_mode.json).`);
             if (p.speakerDelayMs === undefined) warnings.push(`${name}: no speakerDelayMs. Pages will fall back to a guess (${FALLBACK.speakerDelayMs} ms).`);
             else if (!isNum(p.speakerDelayMs) || p.speakerDelayMs < LIMITS.SPEAKER_DELAY_MS[0] || p.speakerDelayMs > LIMITS.SPEAKER_DELAY_MS[1])
                 errors.push(`${name}: speakerDelayMs ${p.speakerDelayMs} is outside ${LIMITS.SPEAKER_DELAY_MS.join('–')} ms.`);
@@ -331,7 +334,6 @@
                 stagger: isNum(p.stagger) ? p.stagger : 0,
                 assumed
             };
-            if (!n.audioUrl) warnings.push(`${p.id}: no audioUrl in pillar_config.`);
             pillars[p.id] = n;
             return n;
         });
@@ -953,7 +955,7 @@
 
     // ---------------------------------------------------------------- Export
     window.SO = {
-        BUILD: '2026-11-18a',
+        BUILD: '2026-12-25a',
         FIREBASE_CONFIG, LIMITS, FALLBACK, db,
         now, onClockSync,
         get serverOffset() { return now() - Date.now(); },   // legacy: server − Date.now()

@@ -7,7 +7,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
-    <script src="config.js?v=2026-11-18a"></script>
+    <script src="config.js?v=2026-12-25a"></script>
     <style>
         body {
             margin: 0;
@@ -170,7 +170,7 @@
     // Constants
     const HEARTBEAT_INTERVAL_MS = 10000;
 
-    const EPILLAR_BUILD = '2026-12-23a';
+    const EPILLAR_BUILD = '2026-12-25a';
 
     // ==================== UTILITY FUNCTIONS ====================
     // Log lines go to the console and to device_logs/<pillar>, so they show in the conductor's
@@ -314,7 +314,7 @@
         const myWarnings = cfg.warnings.filter(w => w.startsWith(mySeat?.id + ':'));
         if (!mine) myWarnings.unshift(`${mySeat?.id} is not listed in pillar_config.`);
         SO.showWarning('pillar', myWarnings);
-        if (mine && mine.audioUrl) {
+        if (mine) {
             document.getElementById('audio-ind').className = 'indicator active';
             log(`📡 pillar_config: speaker ${mine.speakerDelayMs} ms, mic ${mine.micDelayMs} ms${mine.assumed.length ? ' (ASSUMED: ' + mine.assumed.join(', ') + ')' : ''}`);
             return true;
@@ -355,6 +355,29 @@
             animationFrame = null;
         }
         document.getElementById('visualizer-fill').style.width = '0%';
+    }
+
+    // ==================== TUNING TRACK ====================
+    // The pillar's START PICCOLO track comes from tuning_mode.json (assets.pillars.FL etc.), which
+    // the conductor also sends with each run as tuning/current.pillars. pillar_config's audioUrl
+    // is only a fallback, so venue files describe the venue and the show files the sound.
+    // devicedist builds its listening templates from the same source, in the same order.
+    let tuningModeTrack = null;          // from tuning_mode/assets/pillars, read at activation
+    function myPillarKey() { return mySeat.id.replace('PILLAR_', ''); }
+    async function loadTuningModeTrack() {
+        try {
+            const url = (await db.ref(`tuning_mode/assets/pillars/${myPillarKey()}`).once('value')).val();
+            tuningModeTrack = (typeof url === 'string' && url) ? url : null;
+        } catch (e) { log(`⚠️ Could not read tuning_mode: ${e.message}`); }
+        return tuningModeTrack;
+    }
+    function tuningTrackFor(schedule) {
+        const fromRun = schedule && schedule.pillars && schedule.pillars[myPillarKey()];
+        if (fromRun) return { url: fromRun, from: 'tuning run (tuning_mode.json)' };
+        if (tuningModeTrack) return { url: tuningModeTrack, from: 'tuning_mode.json' };
+        const fallback = pillarConfig[mySeat.id]?.audioUrl;
+        if (fallback) return { url: fallback, from: 'pillar_config audioUrl (fallback)' };
+        return { url: null, from: 'nowhere' };
     }
 
     // ==================== SCHEDULE PLAYBACK ====================
@@ -476,7 +499,7 @@
                     lastSeen: SO.now(),
                     status: (isPlaying || showPlaying.size) ? 'PLAYING' : 'ACTIVE',
                     type: 'pillar',
-                    audioUrl: pillarConfig[mySeat.id]?.audioUrl?.split('/').pop() || 'none',
+                    audioUrl: tuningTrackFor(null).url?.split('/').pop() || 'none',
                     speakerDelay: pillarConfig[mySeat.id]?.speakerDelayMs,
                     micDelay: pillarConfig[mySeat.id]?.micDelayMs,
                     isPlaying: isPlaying || showPlaying.size > 0,
@@ -583,7 +606,13 @@
             stopPlayback();
             // Recheck the clock right before calibration; finishes at least 1.5 s before the start
             await SO.clock.recheckBefore(schedule.startTime).catch(e => log(`⚠️ Pre-calibration clock recheck failed: ${e.message}`));
-            schedulePlayback(schedule.startTime, null, 'tuning');
+            const track = tuningTrackFor(schedule);
+            if (!track.url) {
+                log(`❌ No tuning track for ${mySeat.id}: add assets.pillars.${myPillarKey()} to tuning_mode.json`);
+                return;
+            }
+            log(`🎵 Tuning track ${track.url.split('/').pop()} (from ${track.from})`);
+            schedulePlayback(schedule.startTime, track.url, 'tuning');
         });
     }
 
@@ -869,12 +898,16 @@
 
         const myConfig = pillarConfig[mySeat.id];
         log(`🔊 Pillar ${mySeat.id} activated (epillar build ${EPILLAR_BUILD}, config.js build ${SO.BUILD || 'old'}). Waiting for START PICCOLO or a show cue.`);
-        log(`   Audio: ${myConfig?.audioUrl?.split('/').pop() || 'none'}`);
+        await loadTuningModeTrack();
+        const track = tuningTrackFor(null);
+        log(`   Tuning track: ${track.url?.split('/').pop() || 'none'} (from ${track.from})`);
         log(`   Speaker delay: ${myConfig?.speakerDelayMs}ms`);
 
-        // Decode this pillar's own file once and prime the speaker with it
-        if (myConfig && myConfig.audioUrl) {
-            await primeWithWaveform(myConfig.audioUrl);
+        // Decode this pillar's tuning track once and prime the speaker with it
+        if (track.url) {
+            await primeWithWaveform(track.url);
+        } else {
+            log(`⚠️ No tuning track for ${mySeat.id} in tuning_mode.json; START PICCOLO will be silent here`);
         }
         preloadShowAssets();   // background; GO cues won't wait for downloads
 
@@ -906,8 +939,8 @@
     // ==================== INITIALIZATION ====================
     window.onload = async () => {
         log(`🎧 ePillar starting (epillar build ${EPILLAR_BUILD}, config.js build ${SO.BUILD || 'old'})`);
-        if (SO.BUILD !== '2026-11-18a') {
-            log(`⚠️ config.js is build ${SO.BUILD || 'old'}, this page needs 2026-11-18a: close and reopen`);
+        if (SO.BUILD !== '2026-12-25a') {
+            log(`⚠️ config.js is build ${SO.BUILD || 'old'}, this page needs 2026-12-25a: close and reopen`);
             SO.showWarning('build', [`Old copy of config.js (${SO.BUILD || 'old'}). Close this tab and open the link again.`]);
         }
 
@@ -931,9 +964,8 @@
 
         await loadPillarConfig();
 
-        const hasAudio = pillarConfig[mySeat.id]?.audioUrl;
-        if (!hasAudio) {
-            document.getElementById('system-msg').innerHTML = "No audio URL configured for this pillar in pillar_config.json";
+        if (!pillarConfig[mySeat.id]) {
+            document.getElementById('system-msg').innerHTML = `${mySeat.id} is not listed in pillar_config.json`;
             document.getElementById('ready-btn').disabled = true;
         } else {
             document.getElementById('ready-btn').disabled = false;

@@ -12,7 +12,7 @@ Survey Purge: During setup, you might do several "test walks." This button allow
 
 Database Health: Keeping the devices node empty when the show isn't running prevents Firebase from racking up unnecessary "Simultaneous Connection" charges.
 
-Upload checks (config.js): pillar and seat uploads are checked before saving. Errors (missing audioUrl, seats closer than 0.4 m,
+Upload checks (config.js): pillar and seat uploads are checked before saving. Errors (a malformed audioUrl, seats closer than 0.4 m,
 seats far outside the pillars, PILLAR_ rows that disagree with pillar_config) block the upload; warnings ask first.
 
 Seat Configuration: Upload seat_config.tsv to define seat positions for spatial audio calculations. Also computes neighbor map for distributed calibration using the section column from TSV.
@@ -39,7 +39,7 @@ Operational SOP for Admin:
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
-    <script src="config.js?v=2026-11-13a"></script>
+    <script src="config.js?v=2026-12-25a"></script>
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background: #050505; color: #eee; padding: 20px; line-height: 1.4; }
         .dashboard { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
