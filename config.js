@@ -530,11 +530,41 @@
     //   - inside `radius`: rolloff "linear" gives 1 − d/r; anything else ("none") gives 1
     //   - at or beyond `radius`: silent
     // The path time is asset.duration (ms) if the timeline gives one, otherwise the stem's length.
+    //
+    // Multi-point paths: asset.path = [[tSec, x, y], ...] (metres, seconds from the stem's start,
+    // sorted by time). The source moves in straight lines between the points, holds the first
+    // point before it and the last point after it. A path overrides origin/dest; originX/originY
+    // are still written (as the first point) so older pages place the sound sensibly.
+    // generate_timeline.py makes paths from path_pct in the show design files.
+    const pathCache = new WeakMap();   // asset -> parsed path (or null)
+    function parsedPath(asset) {
+        if (pathCache.has(asset)) return pathCache.get(asset);
+        let pts = null;
+        const raw = Array.isArray(asset.path) ? asset.path : (asset.path && typeof asset.path === 'object' ? Object.values(asset.path) : null);
+        if (raw && raw.length >= 1) {
+            pts = raw.map(p => Array.isArray(p) ? p.map(Number) : (p && typeof p === 'object' ? Object.values(p).map(Number) : []))
+                     .filter(p => p.length >= 3 && p.slice(0, 3).every(Number.isFinite))
+                     .sort((a, b) => a[0] - b[0]);
+            if (!pts.length) pts = null;
+        }
+        pathCache.set(asset, pts);
+        return pts;
+    }
+    function pathPointAt(pts, tSec) {
+        if (tSec <= pts[0][0]) return [pts[0][1], pts[0][2]];
+        const last = pts[pts.length - 1];
+        if (tSec >= last[0]) return [last[1], last[2]];
+        let lo = 0, hi = pts.length - 1;              // pts[lo][0] <= t < pts[hi][0]
+        while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid][0] <= tSec) lo = mid; else hi = mid; }
+        const a = pts[lo], b = pts[hi], f = (tSec - a[0]) / ((b[0] - a[0]) || 1);
+        return [a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+    }
     function stemPath(asset) {
         const num = (v, d) => (v === null || v === undefined || v === '' || !Number.isFinite(+v)) ? d : +v;
-        const ox = num(asset.originX, NaN), oy = num(asset.originY, NaN);
+        const pts = parsedPath(asset);
+        const ox = pts ? pts[0][1] : num(asset.originX, NaN), oy = pts ? pts[0][2] : num(asset.originY, NaN);
         return { ox, oy, dx: num(asset.destX, ox), dy: num(asset.destY, oy), r: num(asset.radius, NaN),
-                 linear: asset.rolloff === 'linear' };
+                 linear: asset.rolloff === 'linear', pts };
     }
     function stemPathOk(asset) {
         const s = stemPath(asset);
@@ -544,13 +574,22 @@
     function reachesSeat(asset, seat) {
         if (!stemPathOk(asset)) return false;
         const s = stemPath(asset);
-        return distToSegment({ x: seat.x, y: seat.y }, { x: s.ox, y: s.oy }, { x: s.dx, y: s.dy }) < s.r;
+        const p = { x: seat.x, y: seat.y };
+        if (s.pts) {
+            if (s.pts.length === 1) return Math.hypot(p.x - s.ox, p.y - s.oy) < s.r;
+            for (let i = 1; i < s.pts.length; i++)
+                if (distToSegment(p, { x: s.pts[i - 1][1], y: s.pts[i - 1][2] }, { x: s.pts[i][1], y: s.pts[i][2] }) < s.r) return true;
+            return false;
+        }
+        return distToSegment(p, { x: s.ox, y: s.oy }, { x: s.dx, y: s.dy }) < s.r;
     }
     // Gain (0..1) at the seat, tSec seconds after the stem starts.
     function gainAt(asset, seat, tSec, pathSec) {
         const s = stemPath(asset);
         let x = s.ox, y = s.oy;
-        if ((s.dx !== s.ox || s.dy !== s.oy) && pathSec > 0) {
+        if (s.pts) {
+            [x, y] = pathPointAt(s.pts, tSec);
+        } else if ((s.dx !== s.ox || s.dy !== s.oy) && pathSec > 0) {
             const t = Math.max(0, Math.min(1, tSec / pathSec));
             const e = -(Math.cos(Math.PI * t) - 1) / 2;
             x = s.ox + (s.dx - s.ox) * e;
@@ -562,6 +601,7 @@
     }
     function isMoving(asset) {
         const s = stemPath(asset);
+        if (s.pts) return s.pts.some(p => p[1] !== s.ox || p[2] !== s.oy);
         return s.dx !== s.ox || s.dy !== s.oy;
     }
 
@@ -955,7 +995,7 @@
 
     // ---------------------------------------------------------------- Export
     window.SO = {
-        BUILD: '2026-12-25a',
+        BUILD: '2026-12-25b',
         FIREBASE_CONFIG, LIMITS, FALLBACK, db,
         now, onClockSync,
         get serverOffset() { return now() - Date.now(); },   // legacy: server − Date.now()

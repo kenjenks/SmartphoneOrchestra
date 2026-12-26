@@ -8,7 +8,7 @@
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-database-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.8.0/firebase-auth-compat.js"></script>
-    <script src="config.js?v=2026-12-25a"></script>
+    <script src="config.js?v=2026-12-25b"></script>
 
     <style>
         body {
@@ -1777,7 +1777,7 @@
     }
 
     // ---- Commands from the conductor's seat-map menu (devices/<seat>/command) ----
-    const DEVICEDIST_BUILD = '2026-12-25a';
+    const DEVICEDIST_BUILD = '2026-12-25b';
     const pageStartedAt = SO.now();
     let lastCommandNonce = null;
     function listenForCommands() {
@@ -2352,7 +2352,7 @@
                 if (!SO.spatial.reachesSeat(a, mySeat)) return;            // never comes near this seat
                 stems.push({ url: a.audio_url, timeSec, id: a.id, color: a.color ?? null,
                     asset: { originX: a.originX, originY: a.originY, destX: a.destX, destY: a.destY,
-                             radius: a.radius, rolloff: a.rolloff, duration: a.duration } });
+                             radius: a.radius, rolloff: a.rolloff, duration: a.duration, path: a.path ?? null } });
             });
         });
         return { stems, signature: JSON.stringify(stems) };
@@ -2788,7 +2788,7 @@
 
     window.onload = async () => {
         log(`🚀 Loading... (devicedist build ${DEVICEDIST_BUILD}, config.js build ${SO.BUILD || "old"})`);
-        if (SO.BUILD !== "2026-12-25a") { log(`⚠️ config.js is build ${SO.BUILD || "old"}, this page needs 2026-12-25a: reload`, "warn"); SO.showWarning("build", [`This phone has an old copy of config.js (${SO.BUILD || "old"}). Close this tab and open the link again.`]); }
+        if (SO.BUILD !== "2026-12-25b") { log(`⚠️ config.js is build ${SO.BUILD || "old"}, this page needs 2026-12-25b: reload`, "warn"); SO.showWarning("build", [`This phone has an old copy of config.js (${SO.BUILD || "old"}). Close this tab and open the link again.`]); }
         try {
             await SO.signIn();   // anonymous: lets the database rules tie this seat to this phone
             await resolveIdentity();
