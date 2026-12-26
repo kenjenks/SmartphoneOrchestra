@@ -2,6 +2,15 @@
 #
 # Creates the multi-movement visual_timeline.json file from show_manifest.json
 # and per-movement manifests/configs without modifying client code.
+#
+# Asset types written into each movement's MASTER_MEDIA_SYNC cue:
+#   instrument  audio_assets + visual_assets pair, spatial params from instrument_config
+#   pillar      audio_assets_pillars (pillars self-identify; no spatial params)
+#   light_only  light_assets
+#   patron      patron_assets (storm movements): rain detail variants, lightning crack,
+#               lightning / rain control CSVs and their parameters. Consumed by patron
+#               and house devices (devicedist.html); devices compute their own falloff
+#               from seat position, so no spatial params here either.
 
 import json
 import os
@@ -156,6 +165,77 @@ def generate_multi_movement_timeline(
             asset["color"] = _normalize_color(raw_color)
             movement_assets.append(asset)
 
+
+        # --- PATRON ASSETS (storm movements) ---
+        patron_map = m_data.get("patron_assets", {}) or {}
+        patron_count = 0
+
+        # Rain detail: one asset holding all mono variants.
+        # Each device picks variants[hash(seatId) % len(variants)].
+        rain_variants = [u.strip() for u in (patron_map.get("rain_detail_variants") or [])
+                         if isinstance(u, str) and u.strip()]
+        if patron_map.get("rain_detail_variants") is not None and not rain_variants:
+            warnings.append(f"[{mov_id}] patron_assets.rain_detail_variants is empty.")
+        if rain_variants:
+            movement_assets.append({
+                "id": "PATRON_RAIN_DETAIL",
+                "type": "patron",
+                "subtype": "rain_detail",
+                "variants": rain_variants,
+                "mono": True,
+                "loop": True,
+            })
+            patron_count += 1
+
+        # Lightning crack: mono one-shot played on each lightning cue.
+        crack = (patron_map.get("lightning_crack") or "").strip()
+        if crack:
+            movement_assets.append({
+                "id": "PATRON_LIGHTNING_CRACK",
+                "type": "patron",
+                "subtype": "lightning_crack",
+                "audio_url": crack,
+                "mono": True,
+            })
+            patron_count += 1
+
+        # Control CSVs: lightning cues (t,x,y,intensity) and rain gain curve (t,x,y,rain).
+        for key, asset_id, subtype in (
+            ("lightning_csv", "PATRON_LIGHTNING_CSV", "lightning_csv"),
+            ("rain_control_csv", "PATRON_RAIN_CONTROL", "rain_control_csv"),
+        ):
+            url = (patron_map.get(key) or "").strip()
+            if url:
+                movement_assets.append({"id": asset_id, "type": "patron",
+                                        "subtype": subtype, "csv_url": url})
+                patron_count += 1
+
+        # Parameters: lightning (radius_m, brightness_gain, crack_gain_db) and
+        # rain detail (floor_gain, radius_m).
+        for key, asset_id, subtype in (
+            ("lightning_params", "PATRON_LIGHTNING_PARAMS", "lightning_params"),
+            ("rain_detail_params", "PATRON_RAIN_PARAMS", "rain_detail_params"),
+        ):
+            params = patron_map.get(key)
+            if params is None:
+                continue
+            if not isinstance(params, dict):
+                warnings.append(f"[{mov_id}] patron_assets.{key} should be an object, got {type(params).__name__}.")
+                continue
+            movement_assets.append({"id": asset_id, "type": "patron",
+                                    "subtype": subtype, "params": params})
+            patron_count += 1
+
+        # Pieces that only work together
+        if crack and not (patron_map.get("lightning_csv") or "").strip():
+            warnings.append(f"[{mov_id}] patron lightning_crack has no lightning_csv: devices won't know when to play it.")
+        if rain_variants and not (patron_map.get("rain_control_csv") or "").strip():
+            warnings.append(f"[{mov_id}] patron rain_detail has no rain_control_csv: devices can't shape the rain.")
+        unknown = set(patron_map) - {"rain_detail_variants", "lightning_crack", "lightning_csv",
+                                     "rain_control_csv", "lightning_params", "rain_detail_params"}
+        if unknown:
+            warnings.append(f"[{mov_id}] Unknown patron_assets keys ignored: {', '.join(sorted(unknown))}")
+
         try:
             buffer_s = float(mov_entry.get("buffer_s", 1.0))
         except (TypeError, ValueError):
@@ -176,7 +256,8 @@ def generate_multi_movement_timeline(
                 }
             ],
         })
-        print(f"  Added Movement: {mov_name} ({len(movement_assets)} assets)")
+        print(f"  Added Movement: {mov_name} ({len(movement_assets)} assets"
+              f"{f', {patron_count} patron' if patron_count else ''})")
 
     out_file = output_path or os.path.join(base_dir, "visual_timeline.json")
     os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
@@ -185,16 +266,21 @@ def generate_multi_movement_timeline(
 
     total_instruments = 0
     total_pillars = 0
+    total_patron = 0
     for mov in final_timeline["movements"]:
         for cue in mov["cues"]:
             for asset in cue["assets"]:
-                if asset.get("type") == "pillar":
+                t = asset.get("type")
+                if t == "pillar":
                     total_pillars += 1
+                elif t == "patron":
+                    total_patron += 1
                 else:
                     total_instruments += 1
 
     print(f"\nWrote {out_file} ({len(final_timeline['movements'])} movements, "
-          f"{total_instruments} non-pillar assets, {total_pillars} pillars).")
+          f"{total_instruments} instrument/light assets, {total_pillars} pillars, "
+          f"{total_patron} patron assets).")
 
     if warnings:
         print("\nWarnings:")
@@ -208,4 +294,10 @@ def generate_multi_movement_timeline(
 
 if __name__ == "__main__":
     import sys
-    sys.exit(0 if generate_multi_movement_timeline(strict=True) else 1)
+    # Exit code 1 on any problem, so run_something.bat's errorlevel check stops the build.
+    try:
+        ok = generate_multi_movement_timeline(strict=True) is not None
+    except RuntimeError as e:
+        print(f"ERROR: {e}")
+        ok = False
+    sys.exit(0 if ok else 1)
